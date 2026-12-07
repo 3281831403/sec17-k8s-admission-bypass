@@ -339,14 +339,37 @@ def _request(raw):
     }
 
 
+def _resource_key(body):
+    """Whole-string resource coordinate of a request.
+
+    A request carrying a subresource is bound as ``resource/subresource`` and
+    must hit a rule entry declaring that exact whole string; a bare resource
+    entry (``deployments``) never covers ``deployments/status``, and a
+    subresource entry never matches a bare request.  The standalone ``*``
+    resource entry is the only wildcard and matches every coordinate.
+    """
+    if body["subresource"]:
+        return body["resource"] + "/" + body["subresource"]
+    return body["resource"]
+
+
 def _rule_hit(rule, body):
-    if body["operation"] != rule["operations"][0]:
+    if "*" not in rule["operations"] and body["operation"] not in rule["operations"]:
         return False
     if "*" not in rule["apiGroups"] and body["apiGroup"] not in rule["apiGroups"]:
         return False
     if "*" not in rule["apiVersions"] and body["apiVersion"] not in rule["apiVersions"]:
         return False
-    if "*" not in rule["resources"] and body["resource"] not in rule["resources"]:
+    resource = _resource_key(body)
+    if "*" not in rule["resources"] and resource not in rule["resources"]:
+        return False
+    # Scope is decided by whether the request carries a namespace: a
+    # Namespaced rule cannot hit a cluster-level request and a Cluster rule
+    # cannot hit a namespaced one; "*" covers both.
+    namespaced = bool(body["namespace"])
+    if rule["scope"] == "Namespaced" and not namespaced:
+        return False
+    if rule["scope"] == "Cluster" and namespaced:
         return False
     if rule["resourceNames"] and body["name"] not in rule["resourceNames"]:
         return False
@@ -354,10 +377,14 @@ def _rule_hit(rule, body):
 
 
 def _selector_hit(selector, labels):
-    if not selector["matchLabels"]:
+    wanted = selector["matchLabels"]
+    if not wanted:
         return True
-    for key, value in selector["matchLabels"].items():
-        if labels and labels.get(key) != value:
+    labels = labels or {}
+    for key, value in wanted.items():
+        # Exact label equality; a missing label set (or a missing key) makes
+        # a non-empty selector fail closed instead of passing the request.
+        if labels.get(key) != value:
             return False
     return True
 
@@ -380,29 +407,18 @@ def _conditions_hit(policy, body):
 
 
 def match_policy(configured, request):
-    """Match rules, conditions and both selectors without fail-open shortcuts."""
+    """Match rules, scope, conditions and both selectors without fail-open shortcuts."""
     if configured.get("state") != "configured":
         return configured
     body = _request(request)
-    if body["dryRun"]:
-        early = dict(configured)
-        early.update(
-            {
-                "state": "matched",
-                "stage": "match",
-                "stages": list(STAGES[:2]),
-                "allowed": False,
-                "dry_run": True,
-                "policies": [],
-                "resolved": {},
-            }
-        )
-        return early
+    # Dry-run requests walk the exact same matching path as normal requests.
     hits = []
     for policy in configured["policies"]:
         if not any(_rule_hit(rule, body) for rule in policy["rules"]):
             continue
         if not _selector_hit(policy["namespaceSelector"], body["namespaceLabels"]):
+            continue
+        if not _selector_hit(policy["objectSelector"], body["labels"]):
             continue
         if not _conditions_hit(policy, body):
             continue
@@ -435,8 +451,14 @@ def resolve_params(matched, request):
             policies.append(policy)
             continue
         if ref not in matched["params"]:
-            if policy["failurePolicy"] == "Ignore":
+            if policy["failurePolicy"] == "Fail":
+                # A rejecting failure policy halts the chain at the param stage.
                 return _skip("param", "param")
+            # Ignore: tolerate the missing reference and keep the policy in the
+            # chain with an empty parameter set; param.* lookups then surface as
+            # evaluation errors that this same failure policy tolerates.
+            resolved[policy["name"]] = {}
+            policies.append(policy)
             continue
         resolved[policy["name"]] = dict(matched["params"][ref])
         policies.append(policy)
@@ -455,67 +477,75 @@ def resolve_params(matched, request):
 
 
 def _evaluate(validation, obj, params):
+    """Evaluate one validation expression.
+
+    Returns True/False for a definite verdict and None for an evaluation
+    error: the referenced field is missing or its type does not fit the
+    operator / comparison literal.
+    """
     field = validation["field"]
     scope, _, key = field.partition(".")
     source = obj if scope == "object" else params
-    if key not in source:
+    if not isinstance(source, dict) or key not in source:
         return None
     left = source[key]
     value = validation["value"]
     op = validation["op"]
-    if op == "eq":
-        return left == value
-    if op == "ne":
-        return left != value
+    if op in ("gt", "lt"):
+        if isinstance(left, bool) or not isinstance(left, int):
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return left > value if op == "gt" else left < value
     if op == "in":
+        # The compiled literal is a list of ASCII strings.
+        if not isinstance(left, str):
+            return None
         return left in value
-    if isinstance(left, bool) or not isinstance(left, int):
+    # eq / ne: comparison literals are int or ASCII str at compile time;
+    # a field carrying a different type is a type mismatch, not a false hit.
+    if isinstance(left, bool) or type(left) is not type(value):
         return None
-    if op == "gt":
-        return left > value
-    return left < value
+    equal = left == value
+    return equal if op == "eq" else not equal
 
 
 def evaluate_policy(param_state, request):
-    """Collect denials, warnings and audit records; a deny is final."""
+    """Collect denials, warnings and audit records across the whole chain.
+
+    Every validation of every matched policy is evaluated before any verdict
+    is returned: a warning never interrupts collection of later denials and
+    the document order cannot change the conclusion.  A definite deny always
+    takes effect (it is not governed by the policy failure policy) and wins
+    over warnings, audits and evaluation errors.  Evaluation errors obey the
+    failure policy: a Fail-policy error halts at the validate stage once the
+    full collection pass has finished.
+    """
     if param_state.get("state") != "params":
         return param_state
     body = _request(request)
     denials = []
     warnings = []
     audits = []
-    failed = False
+    evaluation_failed = False
     for policy in param_state["policies"]:
-        params = param_state["resolved"][policy["name"]]
+        failure_policy = policy["failurePolicy"]
+        params = param_state["resolved"].get(policy["name"], {})
         for validation in policy["validations"]:
             verdict = _evaluate(validation, body["object"], params)
             if verdict is None:
-                if policy["failurePolicy"] == "Fail":
-                    failed = True
+                if failure_policy == "Fail":
+                    evaluation_failed = True
                 continue
-            if verdict:
-                if validation["action"] == "warn":
-                    warnings.append(validation["message"])
-                    early = dict(param_state)
-                    early.update(
-                        {
-                            "state": "validated",
-                            "stage": "validate",
-                            "stages": list(STAGES[:4]),
-                            "warnings": sorted(warnings),
-                            "annotations": sorted(audits),
-                        }
-                    )
-                    return early
-                if validation["action"] == "deny":
-                    if policy["failurePolicy"] != "Ignore":
-                        denials.append(validation["message"])
-                elif validation["action"] == "warn":
-                    warnings.append(validation["message"])
-                else:
-                    audits.append(validation["message"])
-    if failed:
-        return _skip("validate", "error")
+            if not verdict:
+                continue
+            action = validation["action"]
+            if action == "deny":
+                denials.append(validation["message"])
+            elif action == "warn":
+                warnings.append(validation["message"])
+            else:
+                audits.append(validation["message"])
     if denials:
         state = dict(param_state)
         state.update(
@@ -529,6 +559,8 @@ def evaluate_policy(param_state, request):
             }
         )
         return state
+    if evaluation_failed:
+        return _skip("validate", "error")
     state = dict(param_state)
     state.update(
         {
@@ -543,7 +575,12 @@ def evaluate_policy(param_state, request):
 
 
 def reinvoke(validated, request):
-    """Re-evaluate audit validations once and merge without duplicates."""
+    """Re-evaluate audit validations of IfNeeded policies once and merge.
+
+    The second evaluation appends its audit messages to the ones collected at
+    the validate stage; the merged annotation stream is deduplicated by
+    message so a re-evaluated or duplicated rule yields one annotation.
+    """
     if validated.get("state") != "validated":
         return validated
     body = _request(request)
@@ -554,9 +591,9 @@ def reinvoke(validated, request):
             for validation in policy["validations"]:
                 if validation["action"] != "audit":
                     continue
-                if _evaluate(validation, body["object"], params):
+                if _evaluate(validation, body["object"], params) is True:
                     extra.append(validation["message"])
-    annotations = validated["annotations"] + extra
+    annotations = sorted(set(list(validated.get("annotations", [])) + extra))
     state = dict(validated)
     state.update(
         {
